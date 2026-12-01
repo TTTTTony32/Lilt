@@ -2,6 +2,12 @@ use std::io::Read;
 use std::net::TcpStream;
 use std::time::Duration;
 
+// The lib test executable needs Common Controls v6 to resolve TaskDialogIndirect at startup.
+#[cfg(all(windows, target_env = "msvc"))]
+#[used]
+#[unsafe(link_section = ".drectve")]
+static COMMON_CONTROLS_MANIFEST: [u8; 168] = *br#" /manifestdependency:"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'" "#;
+
 pub(crate) fn read_http_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
     stream.set_nonblocking(false).ok()?;
     stream
