@@ -403,6 +403,7 @@ function App() {
   const [releaseNoticeOpen, setReleaseNoticeOpen] = useState(false);
   const [releaseNoticeMounted, setReleaseNoticeMounted] = useState(false);
   const [releaseCheckMessage, setReleaseCheckMessage] = useState<string | null>(null);
+  const [hasReleaseUpdate, setHasReleaseUpdate] = useState(false);
   const [releaseCheckPending, setReleaseCheckPending] = useState(false);
   const [releaseUpdateStatus, setReleaseUpdateStatus] = useState<ReleaseUpdateStatus>("ready");
   const [releaseDownloadBytes, setReleaseDownloadBytes] = useState(0);
@@ -491,6 +492,7 @@ function App() {
         return;
       }
       if (!update) {
+        setHasReleaseUpdate(false);
         if (source === "manual") showReleaseCheckMessage("当前已是最新版本");
         return;
       }
@@ -511,6 +513,7 @@ function App() {
       setReleaseDownloadBytes(0);
       setReleaseDownloadTotal(null);
       setReleaseUpdateError(null);
+      setHasReleaseUpdate(true);
       showReleaseNotice(latest);
     } catch {
       if (generation === releaseCheckGenerationRef.current && source === "manual") {
@@ -1779,6 +1782,7 @@ function App() {
               onSaved={handleSettingsSaved}
               onToast={showAppToast}
               onCheckForUpdates={() => void checkForUpdates("manual")}
+              hasReleaseUpdate={hasReleaseUpdate}
               releaseCheckPending={releaseCheckPending}
             />
           </div>
@@ -3237,6 +3241,7 @@ function SettingsView({
   onSaved,
   onToast,
   onCheckForUpdates,
+  hasReleaseUpdate,
   releaseCheckPending,
 }: {
   ref: Ref<SettingsViewHandle>;
@@ -3248,6 +3253,7 @@ function SettingsView({
   onSaved: (snapshot: AppSnapshot) => void;
   onToast: ShowToast;
   onCheckForUpdates: () => void;
+  hasReleaseUpdate: boolean;
   releaseCheckPending: boolean;
 }) {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>("provider");
@@ -4105,7 +4111,7 @@ function SettingsView({
           <div className="card-heading"><div><strong>关于</strong></div></div>
           <div className="about-info-list">
             <div className="about-version-group">
-              <div className="about-info-row"><span>程序版本</span><button className="about-version-button" type="button" onClick={onCheckForUpdates} disabled={releaseCheckPending} aria-busy={releaseCheckPending} aria-label={releaseCheckPending ? "正在检查更新" : "检查更新"} title={releaseCheckPending ? "正在检查更新" : "点击检查更新"}>v{APP_VERSION}</button></div>
+              <div className="about-info-row"><span>程序版本</span><div className="about-app-version"><button className="about-version-button" type="button" onClick={onCheckForUpdates} disabled={releaseCheckPending} aria-busy={releaseCheckPending} aria-label={releaseCheckPending ? "正在检查更新" : "检查更新"} title={releaseCheckPending ? "正在检查更新" : "点击检查更新"}>v{APP_VERSION}</button>{hasReleaseUpdate && <span className="about-update-badge">有更新</span>}</div></div>
               <div className="about-info-row"><span>本地词典版本</span><button className="about-version-button" id="settings-about-dictionary-version" ref={aboutDictionaryRef} type="button" onClick={() => openResourceModal("dictionary")} aria-haspopup="dialog" aria-label="打开本地词典准备弹窗">{snapshot.dictionary.installedRelease ?? "未安装"}</button></div>
               <div className="about-info-row"><span>PDF Engine 版本</span><button className="about-version-button" id="settings-about-pdf-engine" ref={aboutPdfEngineRef} type="button" onClick={() => openResourceModal("pdf-engine")} aria-haspopup="dialog" aria-label="打开 PDF Engine 准备弹窗">{pdfEngine.status?.engineVersion ?? (pdfEngine.statusLoading ? "检查中" : "—")}</button></div>
             </div>

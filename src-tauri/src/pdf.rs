@@ -43,6 +43,11 @@ pub fn read_pdf_bytes(file_path: String) -> Result<Response, String> {
 
 #[tauri::command]
 pub fn reveal_pdf_file(file_path: String) -> Result<(), String> {
+    if let Err(error) = fs::metadata(file_path.trim()) {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Err("找不到译文 PDF 文件".to_string());
+        }
+    }
     let path = validate_pdf_path(&file_path)?;
     tauri_plugin_opener::reveal_item_in_dir(path)
         .or_else(|_| {

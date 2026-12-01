@@ -1052,7 +1052,7 @@ fn extract_engine_archive(archive_path: &Path, staging: &Path) -> Result<(), Str
 
 #[cfg(not(debug_assertions))]
 fn verify_runtime_startup(runtime: &PdfEngineRuntime) -> Result<(), String> {
-    let mut import = runtime.python_command();
+    let mut import = configure_command(runtime.python_command());
     import.args([
         "-s",
         "-c",

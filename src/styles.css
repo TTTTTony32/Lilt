@@ -103,6 +103,8 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .about-info-row > span:first-child { color: #69766b; font-weight: 600; }
 .about-info-row > span:last-child, .about-info-row > strong, .about-info-row > .about-version-button { color: #526456; font-weight: 600; text-align: right; }
 .about-version-button { min-width: 0; padding: 0; border: 0; border-radius: 0; color: #526456; background: transparent; font-size: 12px; text-align: right; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; transition: color var(--motion-fast-duration) var(--motion-ease); }
+.about-app-version { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.about-update-badge { padding: 2px 7px; border-radius: 999px; background: #e4efe5; color: #426248; font-size: 11px; line-height: 1.4; white-space: nowrap; }
 .about-version-button:hover { color: #4f6c56; }
 .about-version-button:focus-visible { outline: 2px solid rgba(113, 145, 120, .42); outline-offset: 2px; }
 .about-version-button:disabled { cursor: wait; opacity: .62; }

@@ -78,13 +78,13 @@ function PdfHistoryDeleteDialog({ entry, open, busy, error, onCancel, onConfirm,
       if (returnFocusRef.current?.isConnected) returnFocusRef.current.focus({ preventScroll: true });
     }} onBackdropClick={(event) => { if (!busy && event.target === event.currentTarget) onCancel(); }}>
       <div className="modal-card pdf-delete-dialog" role="dialog" aria-modal="true" aria-labelledby="pdf-history-delete-title" ref={dialogRef} tabIndex={-1}>
-        <div className="modal-heading"><div><strong id="pdf-history-delete-title">删除历史任务</strong><span>删除后，本地译文和任务文件将一并删除，原始 PDF 不受影响</span></div></div>
+        <div className="modal-heading"><div><strong id="pdf-history-delete-title">{entry.outputMissing ? "译文文件缺失" : "删除历史任务"}</strong><span>{entry.outputMissing ? "找不到译文 PDF，是否仅删除这条历史记录？" : "删除后，本地译文和任务文件将一并删除，原始 PDF 不受影响"}</span></div></div>
         <p className="pdf-delete-file-name">{entry.sourceFileName ?? entry.outputFileName}</p>
-        <label className="pdf-delete-remember"><input type="checkbox" checked={remember} disabled={busy} onChange={(event) => setRemember(event.target.checked)} />记住选择，下次删除不再询问</label>
+        {!entry.outputMissing && <label className="pdf-delete-remember"><input type="checkbox" checked={remember} disabled={busy} onChange={(event) => setRemember(event.target.checked)} />记住选择，下次删除不再询问</label>}
         {error && <p className="error-message" role="alert">{error}</p>}
         <div className="form-actions modal-actions">
           <button className="secondary-button" type="button" disabled={busy} onClick={onCancel}>取消</button>
-          <button className="primary-button pdf-delete-confirm" type="button" disabled={busy} onClick={() => onConfirm(remember)}>{busy ? "删除中…" : "确认删除"}</button>
+          <button className="primary-button pdf-delete-confirm" type="button" disabled={busy} onClick={() => onConfirm(remember)}>{busy ? "删除中…" : entry.outputMissing ? "仅删除记录" : "确认删除"}</button>
         </div>
       </div>
     </AnimatedOverlay>, document.body,
@@ -823,14 +823,21 @@ export default function PdfView({
     setError(null);
   }, [abandonPdfTask]);
 
-  const openOutputDirectory = useCallback(async (path: string) => {
+  const promptMissingHistory = useCallback((entry: PdfTranslationHistoryEntry) => {
+    setHistoryDeleteError(null);
+    setHistoryDeleteEntry({ ...entry, outputMissing: true });
+    setHistoryDeleteOpen(true);
+  }, []);
+
+  const openOutputDirectory = useCallback(async (path: string, entry?: PdfTranslationHistoryEntry) => {
     try {
       await invokeCommand("reveal_pdf_file", { filePath: path });
       setError(null);
     } catch (reason) {
-      setError(describeError(reason, "打开 PDF 文件目录失败"));
+      if (entry && describeError(reason, "") === "找不到译文 PDF 文件") promptMissingHistory(entry);
+      else setError(describeError(reason, "打开 PDF 文件目录失败"));
     }
-  }, []);
+  }, [promptMissingHistory]);
 
   const deleteHistory = useCallback(async (entry: PdfTranslationHistoryEntry, remember: boolean, fromDialog: boolean) => {
     if (historyDeleteBusyRef.current) return;
@@ -838,11 +845,11 @@ export default function PdfView({
     setHistoryDeleteBusy(true);
     setHistoryDeleteError(null);
     try {
-      await invokeCommand("delete_pdf_translation_history", { taskId: entry.taskId });
+      await invokeCommand("delete_pdf_translation_history", { taskId: entry.taskId, ...(entry.outputMissing && { recordOnly: true }) });
       if (disposedRef.current) return;
       setPdfHistory((current) => current.filter((item) => item.taskId !== entry.taskId));
       setHistoryDeleteOpen(false);
-      if (remember) {
+      if (remember && !entry.outputMissing) {
         try {
           window.localStorage.setItem(PDF_HISTORY_SKIP_CONFIRM_KEY, "1");
           setSkipDeleteConfirmation(true);
@@ -852,16 +859,17 @@ export default function PdfView({
       }
     } catch (reason) {
       const message = describeError(reason, "删除 PDF 任务失败");
-      if (fromDialog) setHistoryDeleteError(message);
+      if (message === "找不到译文 PDF 文件") promptMissingHistory(entry);
+      else if (fromDialog) setHistoryDeleteError(message);
       else setError(message);
     } finally {
       historyDeleteBusyRef.current = false;
       if (!disposedRef.current) setHistoryDeleteBusy(false);
     }
-  }, []);
+  }, [promptMissingHistory]);
 
   const requestHistoryDelete = useCallback((entry: PdfTranslationHistoryEntry) => {
-    if (skipDeleteConfirmation) {
+    if (skipDeleteConfirmation && !entry.outputMissing) {
       void deleteHistory(entry, false, false);
       return;
     }
@@ -1045,7 +1053,7 @@ export default function PdfView({
                         {formatPdfHistoryTime(entry.completedAtUnixMs)}
                       </time>
                       <div className="pdf-history-actions">
-                        <button className="pdf-history-action" type="button" onClick={() => void openOutputDirectory(entry.outputPdf)} aria-label={`打开 ${entry.outputFileName} 所在文件夹`} title="打开文件夹"><FolderOpen size={15} /></button>
+                        <button className="pdf-history-action" type="button" onClick={() => void openOutputDirectory(entry.outputPdf, entry)} aria-label={`打开 ${entry.outputFileName} 所在文件夹`} title="打开文件夹"><FolderOpen size={15} /></button>
                         <button className="pdf-history-action pdf-history-action-delete" type="button" disabled={historyDeleteBusy} onClick={() => requestHistoryDelete(entry)} aria-label={`删除 ${entry.sourceFileName ?? entry.outputFileName} 任务`} title="删除任务"><Trash2 size={15} /></button>
                       </div>
                     </div>

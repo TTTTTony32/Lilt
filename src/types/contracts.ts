@@ -529,6 +529,7 @@ export interface PdfTranslationHistoryEntry {
   completedAtUnixMs: number | null;
   outputMode: string | null;
   pageCount: number | null;
+  outputMissing: boolean;
   legacy: boolean;
 }
 
@@ -935,6 +936,7 @@ export function decodePdfTranslationHistory(value: unknown): PdfTranslationHisto
       completedAtUnixMs,
       outputMode: outputMode.value,
       pageCount: pageCount.value,
+      outputMissing: item.outputMissing === true,
       legacy: item.legacy,
     });
   }

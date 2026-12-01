@@ -222,6 +222,7 @@ pub struct PdfTranslationHistoryEntry {
     output_mode: Option<String>,
     page_count: Option<u32>,
     incomplete_count: Option<u32>,
+    output_missing: bool,
     legacy: bool,
 }
 
@@ -386,6 +387,9 @@ pub fn list_pdf_translation_history(
             continue;
         }
 
+        if canonical_task_dir.join("history.dismissed").exists() {
+            continue;
+        }
         let item = read_pdf_translation_history_manifest(&canonical_task_dir, &task_id)
             .or_else(|| recover_pdf_translation_history(&canonical_task_dir, &task_id));
         if let Some(item) = item {
@@ -406,6 +410,7 @@ pub fn list_pdf_translation_history(
 pub fn delete_pdf_translation_history(
     state: State<'_, AppState>,
     task_id: String,
+    record_only: Option<bool>,
 ) -> Result<(), String> {
     let jobs = state
         .pdf_jobs
@@ -414,10 +419,14 @@ pub fn delete_pdf_translation_history(
     if jobs.contains_key(&task_id) {
         return Err("任务正在运行，无法删除".to_string());
     }
-    delete_pdf_history_entry(&state.data_dir, &task_id)
+    delete_pdf_history_entry(&state.data_dir, &task_id, record_only.unwrap_or(false))
 }
 
-fn delete_pdf_history_entry(data_dir: &Path, task_id: &str) -> Result<(), String> {
+fn delete_pdf_history_entry(
+    data_dir: &Path,
+    task_id: &str,
+    record_only: bool,
+) -> Result<(), String> {
     let id = Uuid::parse_str(task_id).map_err(|_| "PDF 任务标识无效".to_string())?;
     if id.hyphenated().to_string() != task_id {
         return Err("PDF 任务标识无效".to_string());
@@ -425,16 +434,27 @@ fn delete_pdf_history_entry(data_dir: &Path, task_id: &str) -> Result<(), String
     let data_root = data_dir
         .canonicalize()
         .map_err(|error| format!("读取应用数据目录失败：{error}"))?;
-    let history_root = data_dir
-        .join("pdf_jobs")
-        .canonicalize()
-        .map_err(|error| format!("读取 PDF 任务目录失败：{error}"))?;
+    let missing_task = || {
+        if record_only {
+            Ok(())
+        } else {
+            Err("找不到译文 PDF 文件".to_string())
+        }
+    };
+    let history_root = match data_dir.join("pdf_jobs").canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return missing_task(),
+        Err(error) => return Err(format!("读取 PDF 任务目录失败：{error}")),
+    };
     if !history_root.starts_with(&data_root) || !history_root.is_dir() {
         return Err("PDF 任务目录无效".to_string());
     }
     let task_dir = history_root.join(task_id);
-    let metadata =
-        fs::symlink_metadata(&task_dir).map_err(|error| format!("读取 PDF 任务失败：{error}"))?;
+    let metadata = match fs::symlink_metadata(&task_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return missing_task(),
+        Err(error) => return Err(format!("读取 PDF 任务失败：{error}")),
+    };
     if !metadata.file_type().is_dir() {
         return Err("PDF 任务目录无效".to_string());
     }
@@ -444,11 +464,19 @@ fn delete_pdf_history_entry(data_dir: &Path, task_id: &str) -> Result<(), String
     if task_dir.parent() != Some(history_root.as_path()) {
         return Err("PDF 任务目录无效".to_string());
     }
-    if read_pdf_translation_history_manifest(&task_dir, task_id)
-        .or_else(|| recover_pdf_translation_history(&task_dir, task_id))
-        .is_none()
-    {
-        return Err("PDF 历史任务不存在".to_string());
+    if record_only {
+        // Legacy history is inferred from files. A marker also suppresses recovery on refresh.
+        return fs::File::create_new(task_dir.join("history.dismissed"))
+            .map(|_| ())
+            .or_else(|error| match error.kind() {
+                std::io::ErrorKind::AlreadyExists => Ok(()),
+                _ => Err(format!("删除 PDF 历史记录失败：{error}")),
+            });
+    }
+    let entry = read_pdf_translation_history_manifest(&task_dir, task_id)
+        .or_else(|| recover_pdf_translation_history(&task_dir, task_id));
+    if entry.is_none_or(|entry| entry.output_missing) {
+        return Err("找不到译文 PDF 文件".to_string());
     }
     fs::remove_dir_all(&task_dir).map_err(|error| format!("删除 PDF 任务文件失败：{error}"))
 }
@@ -2004,7 +2032,35 @@ fn read_pdf_translation_history_manifest(
     {
         return None;
     }
-    let output_path = resolve_task_relative_pdf(task_dir, &manifest.output_file)?;
+    let (output_path, output_missing) =
+        match resolve_task_relative_pdf(task_dir, &manifest.output_file) {
+            Some(path) => (path, false),
+            None => {
+                let relative = Path::new(&manifest.output_file);
+                if !is_pdf_basename(relative.file_name()?.to_str()?) {
+                    return None;
+                }
+                let mut path = task_dir.to_path_buf();
+                let mut missing = false;
+                for component in relative.components() {
+                    let std::path::Component::Normal(name) = component else {
+                        return None;
+                    };
+                    path.push(name);
+                    match fs::symlink_metadata(&path) {
+                        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            missing = true
+                        }
+                        _ => return None,
+                    }
+                }
+                if !missing {
+                    return None;
+                }
+                (path, true)
+            }
+        };
     let output_file_name = output_path.file_name()?.to_str()?.to_string();
     Some(PdfTranslationHistoryEntry {
         task_id: expected_task_id.to_string(),
@@ -2015,6 +2071,7 @@ fn read_pdf_translation_history_manifest(
         output_mode: manifest.output_mode,
         page_count: manifest.page_count,
         incomplete_count: manifest.incomplete_count,
+        output_missing,
         legacy: false,
     })
 }
@@ -2093,6 +2150,7 @@ fn recover_pdf_translation_history(
         output_mode,
         page_count: None,
         incomplete_count: None,
+        output_missing: false,
         legacy: true,
     })
 }
@@ -2254,6 +2312,37 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn missing_pdf_history_preserves_remaining_files() {
+        let temp = TestTempDir::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = temp.path().join("pdf_jobs").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("translated.pdf");
+        std::fs::write(&output, b"%PDF-test").unwrap();
+        super::write_pdf_translation_history_manifest(
+            &dir,
+            &id,
+            "source.pdf",
+            output.to_str().unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        std::fs::remove_file(output).unwrap();
+        std::fs::write(dir.join("notes"), b"keep").unwrap();
+        assert!(
+            super::read_pdf_translation_history_manifest(&dir, &id)
+                .unwrap()
+                .output_missing
+        );
+        assert!(delete_pdf_history_entry(temp.path(), &id, false).is_err());
+        delete_pdf_history_entry(temp.path(), &id, true).unwrap();
+        assert!(dir.join("history.dismissed").is_file());
+        assert_eq!(std::fs::read(dir.join("notes")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn deleting_pdf_history_removes_only_the_selected_task_directory() {
         let temp = TestTempDir::new();
         let task_id = uuid::Uuid::new_v4().to_string();
@@ -2264,10 +2353,10 @@ mod tests {
         let original = temp.path().join("original.pdf");
         std::fs::write(&original, b"original").unwrap();
 
-        delete_pdf_history_entry(temp.path(), &task_id).unwrap();
+        delete_pdf_history_entry(temp.path(), &task_id, false).unwrap();
         assert!(!task_dir.exists());
         assert_eq!(std::fs::read(&original).unwrap(), b"original");
-        assert!(delete_pdf_history_entry(temp.path(), "../original.pdf").is_err());
+        assert!(delete_pdf_history_entry(temp.path(), "../original.pdf", false).is_err());
         assert!(original.exists());
     }
 

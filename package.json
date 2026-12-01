@@ -1,7 +1,7 @@
 {
   "name": "lilt",
   "private": true,
-  "version": "0.8.1",
+  "version": "0.8.2",
   "type": "module",
   "engines": {
     "node": ">=24"
@@ -12,6 +12,7 @@
     "preview": "vite preview",
     "typecheck": "tsc -b",
     "lint": "eslint src",
+    "test:rust": "node src-tauri/test-rust.mjs",
     "lint:rust": "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib --bins --all-features -- -D clippy::correctness",
     "test": "vitest run --config vitest.config.ts",
     "tauri": "tauri"

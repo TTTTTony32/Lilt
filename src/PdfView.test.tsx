@@ -20,12 +20,13 @@ describe("PDF history actions", () => {
   });
 
   it("confirms deletion, remembers only a successful choice, and allows restoring the prompt", async () => {
-    const entries = ["first", "second"].map((id) => ({
+    const entries = ["first", "second", "third"].map((id) => ({
       taskId: id, sourceFileName: `${id}.pdf`, outputFileName: `${id}.pdf`,
       outputPdf: `C:/${id}.pdf`, completedAtUnixMs: 1, outputMode: "bilingual", pageCount: 1, legacy: false,
     }));
     let failFirstDeletion = true;
     invokeCommand.mockImplementation(async (command: string, args?: { taskId?: string }) => {
+      if (command === "reveal_pdf_file" && (args as { filePath?: string })?.filePath === "C:/third.pdf") throw "找不到译文 PDF 文件";
       if (command === "list_pdf_translation_history") return [...entries];
       if (command === "delete_pdf_translation_history") {
         if (failFirstDeletion) {
@@ -75,6 +76,16 @@ describe("PDF history actions", () => {
     await act(async () => { container.querySelector<HTMLButtonElement>('button[title="删除任务"]')!.click(); });
     expect(invokeCommand).toHaveBeenCalledWith("delete_pdf_translation_history", { taskId: "second" });
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+    const missingFolder = container.querySelector<HTMLButtonElement>('button[title="打开文件夹"]')!;
+    await act(async () => { missingFolder.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("仅删除这条历史记录");
+    expect(document.querySelector('.pdf-delete-remember')).toBeNull();
+    await act(async () => { document.querySelector<HTMLButtonElement>('[role="dialog"] .secondary-button')!.click(); });
+    expect(container.textContent).toContain("third.pdf");
+    await act(async () => { missingFolder.click(); });
+    await act(async () => { document.querySelector<HTMLButtonElement>('.pdf-delete-confirm')!.click(); });
+    expect(invokeCommand).toHaveBeenCalledWith("delete_pdf_translation_history", { taskId: "third", recordOnly: true });
+    expect(container.textContent).not.toContain("third.pdf");
     await act(async () => { container.querySelector<HTMLButtonElement>('.pdf-history-restore-confirm')!.click(); });
     expect(window.localStorage.length).toBe(0);
     await act(async () => { root.unmount(); });
