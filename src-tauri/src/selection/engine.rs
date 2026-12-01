@@ -47,6 +47,8 @@ pub(super) fn create_automation() -> windows::core::Result<UIAutomation> {
 
 pub(super) enum Outcome {
     Text(String),
+    CopyOnly,
+    Invalid,
     Object,
     Empty,
     TimedOut,
@@ -132,7 +134,71 @@ unsafe fn accessible(accessible: &IAccessible, deadline: Instant) -> Outcome {
     }
 }
 
-fn pattern(element: &UIElement, deadline: Instant) -> Outcome {
+fn supports_gesture(
+    range: &windows::Win32::UI::Accessibility::IUIAutomationTextRange,
+    context: &SelectionSourceContext,
+) -> bool {
+    use windows::Win32::System::Ole::{
+        SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
+        SafeArrayGetLBound, SafeArrayGetUBound,
+    };
+    let (Some(press), Some(release)) = (context.press_point, context.release_point) else {
+        return context.press_point.is_none();
+    };
+    // UIA returns an owned one-dimensional SAFEARRAY of doubles, four per rectangle.
+    unsafe {
+        let Ok(array) = range.GetBoundingRectangles() else {
+            return false;
+        };
+        if array.is_null() {
+            return false;
+        }
+        let supported = (|| {
+            if SafeArrayGetDim(array) != 1 || SafeArrayGetElemsize(array) != 8 {
+                return None;
+            }
+            let low = SafeArrayGetLBound(array, 1).ok()?;
+            let high = SafeArrayGetUBound(array, 1).ok()?;
+            let count = i64::from(high) - i64::from(low) + 1;
+            if count < 4 || count % 4 != 0 {
+                return None;
+            }
+            let rect = |start: i32| {
+                let mut values = [0.0f64; 4];
+                for (index, value) in values.iter_mut().enumerate() {
+                    SafeArrayGetElement(
+                        array,
+                        &(start + index as i32),
+                        std::ptr::from_mut(value).cast(),
+                    )
+                    .ok()?;
+                }
+                Some(values)
+            };
+            if !super::is_real_drag(Some(press), Some(release)) {
+                // A repeated click may select a whole word or paragraph around the pointer.
+                for start in (low..=high).step_by(4).take(256) {
+                    let [left, top, width, height] = rect(start)?;
+                    let (x, y) = (f64::from(release.0), f64::from(release.1));
+                    if left <= x && x <= left + width && top <= y && y <= top + height {
+                        return Some(true);
+                    }
+                }
+                return Some(false);
+            }
+            Some(super::policy::matches_drag_edges(
+                press,
+                release,
+                rect(low)?,
+                rect(high - 3)?,
+            ))
+        })();
+        let _ = SafeArrayDestroy(array);
+        supported.unwrap_or(false)
+    }
+}
+
+fn pattern(element: &UIElement, deadline: Instant, context: &SelectionSourceContext) -> Outcome {
     if Instant::now() >= deadline {
         return Outcome::TimedOut;
     }
@@ -157,6 +223,7 @@ fn pattern(element: &UIElement, deadline: Instant) -> Outcome {
         Ok(count) => count.min(MAX_SELECTION_RANGES),
         Err(error) => return call_failure(error, deadline),
     };
+    let mut collapsed = false;
     for index in 0..count {
         if Instant::now() >= deadline {
             return Outcome::TimedOut;
@@ -170,9 +237,27 @@ fn pattern(element: &UIElement, deadline: Instant) -> Outcome {
         }
         match unsafe { range.GetText(1_000_001) } {
             Ok(value) => {
+                if value.is_empty() {
+                    use windows::Win32::UI::Accessibility::{
+                        TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+                    };
+                    collapsed |= unsafe {
+                        range.CompareEndpoints(
+                            TextPatternRangeEndpoint_Start,
+                            &range,
+                            TextPatternRangeEndpoint_End,
+                        )
+                    }
+                    .ok()
+                        == Some(0);
+                }
                 let result = text(value.to_string());
                 if matches!(result, Outcome::Text(_)) {
-                    return result;
+                    return if supports_gesture(&range, context) {
+                        result
+                    } else {
+                        Outcome::CopyOnly
+                    };
                 }
             }
             Err(error) => return call_failure(error, deadline),
@@ -183,6 +268,9 @@ fn pattern(element: &UIElement, deadline: Instant) -> Outcome {
     if Instant::now() >= deadline {
         Outcome::TimedOut
     } else {
+        if collapsed {
+            return Outcome::Invalid;
+        }
         Outcome::Empty
     }
 }
@@ -212,18 +300,9 @@ pub(super) fn read(automation: Option<&UIAutomation>, context: &SelectionSourceC
 }
 
 fn pipeline(uia: impl FnOnce() -> Outcome, msaa: impl FnOnce() -> Outcome) -> Outcome {
-    let first = uia();
-    if matches!(first, Outcome::Text(_) | Outcome::TimedOut) {
-        return first;
-    }
-    let second = msaa();
-    if matches!(second, Outcome::Text(_) | Outcome::TimedOut) {
-        return second;
-    }
-    if matches!(first, Outcome::Object) || matches!(second, Outcome::Object) {
-        Outcome::Object
-    } else {
-        Outcome::Empty
+    match uia() {
+        Outcome::Empty => msaa(),
+        result => result,
     }
 }
 
@@ -244,8 +323,41 @@ fn read_uia(
                 return (Outcome::TimedOut, false);
             }
             if focused.get_process_id().ok() == Some(context.process_id) {
-                let result = pattern(&focused, deadline);
-                if matches!(result, Outcome::Text(_) | Outcome::TimedOut) {
+                let native: &windows::Win32::UI::Accessibility::IUIAutomationElement =
+                    focused.as_ref();
+                let client: &IUIAutomation = automation.as_ref();
+                let mut element = native.clone();
+                let mut verified = false;
+                if let Ok(walker) = unsafe { client.ControlViewWalker() } {
+                    for _ in 0..=MAX_ANCESTORS {
+                        if Instant::now() >= deadline {
+                            return (Outcome::TimedOut, false);
+                        }
+                        if let Ok(hwnd) = unsafe { element.CurrentNativeWindowHandle() } {
+                            if !hwnd.0.is_null() {
+                                if super::root_window_from_raw(hwnd.0 as isize)
+                                    != Some(context.root_window)
+                                {
+                                    return (Outcome::Invalid, false);
+                                }
+                                verified = true;
+                                break;
+                            }
+                        }
+                        let Ok(parent) = (unsafe { walker.GetParentElement(&element) }) else {
+                            break;
+                        };
+                        element = parent;
+                    }
+                }
+                if !verified {
+                    return (Outcome::Empty, false);
+                }
+                let result = pattern(&focused, deadline, context);
+                if matches!(
+                    result,
+                    Outcome::Text(_) | Outcome::CopyOnly | Outcome::Invalid | Outcome::TimedOut
+                ) {
                     return (result, false);
                 }
                 // A focused web container often has no TextPattern; its Document
@@ -278,8 +390,14 @@ fn read_uia(
                             Ok(_) => break,
                             Err(error) => return (call_failure(error.into(), deadline), false),
                         }
-                        let result = pattern(&parent, deadline);
-                        if matches!(result, Outcome::Text(_) | Outcome::TimedOut) {
+                        let result = pattern(&parent, deadline, context);
+                        if matches!(
+                            result,
+                            Outcome::Text(_)
+                                | Outcome::CopyOnly
+                                | Outcome::Invalid
+                                | Outcome::TimedOut
+                        ) {
                             return (result, false);
                         }
                         current = parent;
@@ -319,6 +437,9 @@ fn read_uia(
                     if let Some(a) = legacy_accessible {
                         msaa_read = true;
                         match unsafe { accessible(&a, deadline) } {
+                            Outcome::Text(_) if context.press_point.is_some() => {
+                                return (Outcome::CopyOnly, true);
+                            }
                             Outcome::Text(t) => return (Outcome::Text(t), true),
                             Outcome::Object => object = true,
                             Outcome::TimedOut => return (Outcome::TimedOut, true),
@@ -354,6 +475,9 @@ fn read_accessible(context: &SelectionSourceContext, deadline: Instant) -> Outco
     {
         let a = unsafe { IAccessible::from_raw(raw) };
         match unsafe { accessible(&a, deadline) } {
+            Outcome::Text(_) if context.press_point.is_some() => {
+                return Outcome::CopyOnly;
+            }
             Outcome::Text(t) => return Outcome::Text(t),
             Outcome::Object => object = true,
             Outcome::TimedOut => return Outcome::TimedOut,
@@ -377,9 +501,10 @@ mod tests {
         assert!(
             matches!(pipeline(||Outcome::Text("uia".into()),||panic!("MSAA must not run after UIA text")),Outcome::Text(t) if t=="uia")
         );
-        assert!(
-            matches!(pipeline(||Outcome::Object,||Outcome::Text("msaa".into())),Outcome::Text(t) if t=="msaa")
-        );
+        assert!(matches!(
+            pipeline(|| Outcome::Object, || panic!("object blocks capture")),
+            Outcome::Object
+        ));
         assert!(matches!(
             pipeline(|| Outcome::Object, || Outcome::Empty),
             Outcome::Object

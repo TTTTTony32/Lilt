@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 #[cfg(windows)]
 mod engine;
+#[cfg(windows)]
+mod policy;
 
 const SELECTION_EVENT: &str = "selection_available";
 const SELECTION_TRIGGER_EVENT: &str = "selection_trigger_available";
@@ -1652,29 +1654,30 @@ fn read_prepared_selection(
             .as_ref()
             .ok_or_else(no_selection_failure)?;
         ensure_source_window_foreground(context)?;
-        match engine::read(automation, context) {
-            engine::Outcome::Text(text) => {
-                ensure_source_window_foreground(context)?;
-                text
+        let native = match engine::read(automation, context) {
+            engine::Outcome::Text(text) => Some(text),
+            engine::Outcome::Object | engine::Outcome::Invalid => {
+                return Err(no_selection_failure());
             }
-            engine::Outcome::Object => return Err(no_selection_failure()),
             engine::Outcome::TimedOut => {
                 return Err(SelectionCaptureFailure::new(
                     "selection_read_timeout",
                     "文本选区读取超时",
                 ));
             }
-            engine::Outcome::Empty => {
-                if !service.owns_generation(prepared.generation) {
-                    return Err(no_selection_failure());
-                }
-                wait_for_shortcut_release()?;
-                if !service.owns_generation(prepared.generation) {
-                    return Err(no_selection_failure());
-                }
-                capture_clipboard_selection(context, service)?
-            }
-        }
+            engine::Outcome::CopyOnly | engine::Outcome::Empty => None,
+        };
+        let copied = capture_clipboard_selection(context, service);
+        validate_copy_context(context, service)?;
+        policy::select_text(native, copied, |error| {
+            matches!(
+                error.code,
+                "clipboard_open_failed"
+                    | "clipboard_format_unsafe"
+                    | "clipboard_snapshot_failed"
+                    | "copy_unavailable"
+            )
+        })?
     };
     Ok(SelectionCandidate {
         trigger_id: prepared.trigger_id.clone(),
@@ -1915,91 +1918,126 @@ fn ensure_source_window_foreground(
 }
 
 #[cfg(windows)]
+fn validate_copy_context(
+    context: &SelectionSourceContext,
+    service: &SelectionService,
+) -> Result<(), SelectionCaptureFailure> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    if service.owns_generation(context.generation)
+        && root_window_from_raw(unsafe { GetForegroundWindow() }.0 as isize)
+            == Some(context.root_window)
+        && process_id_from_root(context.root_window) == Some(context.process_id)
+    {
+        Ok(())
+    } else {
+        Err(no_selection_failure())
+    }
+}
+
+#[cfg(windows)]
 fn capture_clipboard_selection(
     context: &SelectionSourceContext,
     service: &SelectionService,
 ) -> Result<String, SelectionCaptureFailure> {
-    use uiautomation::clipboards::Clipboard;
-    use uiautomation::inputs::Keyboard;
-
-    ensure_source_window_foreground(context)?;
-    let snapshot = {
-        let clipboard = Clipboard::open().map_err(|error| {
+    use uiautomation::{clipboards::Clipboard, inputs::Keyboard};
+    use windows::Win32::System::DataExchange::{GetClipboardOwner, GetClipboardSequenceNumber};
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
+    let sequence = || unsafe { GetClipboardSequenceNumber() };
+    let external_write = || SelectionCaptureFailure::new("clipboard_changed", "剪贴板内容已经改变");
+    wait_for_shortcut_release()?;
+    validate_copy_context(context, service)?;
+    let restore_window = service
+        .app_handle()
+        .and_then(|app| app.get_webview_window("main"))
+        .and_then(|window| window.hwnd().ok())
+        .ok_or_else(|| {
+            SelectionCaptureFailure::new("clipboard_open_failed", "无法准备剪贴板恢复窗口")
+        })?;
+    let open = || Clipboard::open_for(restore_window.into());
+    let (snapshot, baseline) = {
+        let clipboard = open().map_err(|e| {
             SelectionCaptureFailure::new(
                 "clipboard_open_failed",
-                format!("无法打开系统剪贴板：{error}"),
+                format!("无法打开系统剪贴板：{e}"),
             )
         })?;
         clipboard_has_unsafe_formats(&clipboard)?;
-        clipboard.snapshot().map_err(|error| {
+        let snapshot = clipboard.snapshot().map_err(|e| {
             SelectionCaptureFailure::new(
                 "clipboard_snapshot_failed",
-                format!("无法安全保存系统剪贴板：{error}"),
+                format!("无法保存系统剪贴板：{e}"),
             )
-        })?
+        })?;
+        (snapshot, sequence())
     };
-    let sentinel = format!("__lilt_selection_sentinel_{}__", Uuid::new_v4());
-    let capture_result = (|| {
-        {
-            let clipboard = Clipboard::open().map_err(|error| {
-                SelectionCaptureFailure::new(
-                    "clipboard_open_failed",
-                    format!("无法准备系统剪贴板：{error}"),
-                )
-            })?;
-            clipboard.set_text(&sentinel).map_err(|error| {
-                SelectionCaptureFailure::new(
-                    "clipboard_write_failed",
-                    format!("无法准备剪贴板选区读取：{error}"),
-                )
-            })?;
+    if baseline == 0 {
+        return Err(external_write());
+    }
+    for shortcut in ["{ctrl}({INSERT})", "{ctrl}(c)"] {
+        wait_for_shortcut_release()?;
+        validate_copy_context(context, service)?;
+        if sequence() != baseline {
+            return Err(external_write());
         }
-        for shortcut in ["{ctrl}({INSERT})", "{ctrl}(c)"] {
-            wait_for_shortcut_release()?;
-            if !service.owns_generation(context.generation) {
-                return Err(no_selection_failure());
-            }
-            ensure_source_window_foreground(context)?;
-            Keyboard::new()
-                .interval(0)
-                .send_keys(shortcut)
-                .map_err(|error| {
-                    SelectionCaptureFailure::new(
-                        "clipboard_copy_failed",
-                        format!("无法请求目标应用复制选区：{error}"),
-                    )
-                })?;
-            let deadline = Instant::now() + CLIPBOARD_CAPTURE_TIMEOUT;
-            loop {
-                if !service.owns_generation(context.generation) {
-                    return Err(no_selection_failure());
-                }
-                if let Ok(clipboard) = Clipboard::open() {
-                    if let Ok(text) = clipboard.get_text() {
-                        if text != sentinel && !text.trim().is_empty() {
-                            return Ok(text);
-                        }
+        Keyboard::new()
+            .interval(0)
+            .send_keys(shortcut)
+            .map_err(|e| {
+                SelectionCaptureFailure::new(
+                    "clipboard_copy_failed",
+                    format!("无法请求目标应用复制选区：{e}"),
+                )
+            })?;
+        let deadline = Instant::now() + CLIPBOARD_CAPTURE_TIMEOUT;
+        loop {
+            if sequence() != baseline {
+                if let Ok(clipboard) = open() {
+                    let owner = unsafe { GetClipboardOwner() }.ok().map(|h| h.0 as isize);
+                    if !policy::source_copy(
+                        baseline,
+                        sequence(),
+                        owner.and_then(process_id_from_root),
+                        owner.and_then(root_window_from_raw).map(|root| {
+                            let visible =
+                                unsafe { IsWindowVisible(HWND(root as *mut _)) }.as_bool();
+                            (root, visible)
+                        }),
+                        (context.process_id, context.root_window),
+                    ) {
+                        return Err(external_write());
                     }
+                    validate_copy_context(context, service)?;
+                    let result = clipboard_has_unsafe_formats(&clipboard)
+                        .and_then(|()| {
+                            clipboard
+                                .get_text()
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                                .ok_or_else(no_selection_failure)
+                        })
+                        .map_err(|_| no_selection_failure());
+                    // Ownership, read and restore share the same clipboard lock.
+                    return finish_clipboard_capture(
+                        result,
+                        clipboard
+                            .restore(snapshot)
+                            .map_err(|e| format!("无法恢复系统剪贴板：{e}")),
+                    );
                 }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(CLIPBOARD_POLL_INTERVAL);
             }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(CLIPBOARD_POLL_INTERVAL);
         }
-        Err(SelectionCaptureFailure::new(
-            "no_selection",
-            "当前没有可读取的文本选区",
-        ))
-    })();
-    let restore_result = Clipboard::open()
-        .map_err(|error| format!("无法重新打开系统剪贴板：{error}"))
-        .and_then(|clipboard| {
-            clipboard
-                .restore(snapshot)
-                .map_err(|error| format!("无法恢复系统剪贴板：{error}"))
-        });
-    finish_clipboard_capture(capture_result, restore_result)
+    }
+    if sequence() != baseline {
+        return Err(external_write());
+    }
+    Err(SelectionCaptureFailure::new(
+        "copy_unavailable",
+        "应用未提供复制文本",
+    ))
 }
 
 #[cfg(windows)]
