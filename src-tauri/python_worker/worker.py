@@ -880,6 +880,14 @@ class BabelDocWorker:
     ) -> None:
         task_id = self._task_id
         assert task_id is not None
+        stage = "engine_starting"
+
+        def emit_progress(event: dict[str, Any]) -> None:
+            nonlocal stage
+            if event.get("stage") and event["stage"] != "stage_summary":
+                stage = event["stage"]
+            self.emit(event)
+
         try:
             options = message.get("pdf_options")
             if not isinstance(options, dict):
@@ -911,7 +919,7 @@ class BabelDocWorker:
                     output_dir,
                     self.router,
                     self.cancel_event,
-                    self.emit,
+                    emit_progress,
                     babeldoc_api,
                     preflight=preflight,
                 )
@@ -934,13 +942,24 @@ class BabelDocWorker:
             self.emit({"type": "CANCELLED", "task_id": task_id, "reason": str(exc)})
         except Exception as exc:  # noqa: BLE001 - boundary converts all engine errors
             logger.exception("PDF Worker job failed")
+            # Library recursion can bury the worker call site under hundreds of frames.
+            frame = exc.__traceback__
+            location = "_run_job"
+            while frame is not None:
+                if frame.tb_frame.f_code.co_filename == __file__:
+                    location = f"{frame.tb_frame.f_code.co_name}:{frame.tb_lineno}"
+                frame = frame.tb_next
+            diagnostic = f"{stage} · {type(exc).__name__} · {location}"
+            detail = str(exc).splitlines()
+            if detail and detail[0]:
+                diagnostic += f" · {detail[0][:500]}"
             self.emit(
                 {
                     "type": "ERROR",
                     "task_id": task_id,
                     "error": {
                         "code": "babeldoc_failed",
-                        "message": str(exc).splitlines()[0][:500] or "PDF 翻译失败",
+                        "message": diagnostic,
                         "retryable": False,
                     },
                 }
@@ -1100,7 +1119,9 @@ def _run_translation_stage(translator: LiltTranslator, config: Any, docs: Any) -
                     progress.advance(1)
                     continue
                 original_unicode = paragraph.unicode
-                original_composition = copy.deepcopy(paragraph.pdf_paragraph_composition)
+                # BabelDOC replaces the composition list when applying translated text.
+                # Keep the original nodes for rollback, including deeply nested graphics.
+                original_composition = list(paragraph.pdf_paragraph_composition)
                 tracker = ParagraphTranslateTracker()
                 try:
                     text, translate_input = engine.pre_translate_paragraph(paragraph, tracker, fonts, xfonts)

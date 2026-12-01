@@ -21,10 +21,10 @@ use crate::AppState;
 
 pub(crate) const BABELDOC_ENGINE_VERSION: &str = "babeldoc-0.6.4";
 const BABELDOC_VERSION: &str = "0.6.4";
-const PDF_ENGINE_RELEASE_REVISION: &str = "r4";
+const PDF_ENGINE_RELEASE_REVISION: &str = "r5";
 const SUPPORTED_ENGINE_TARGET: &str = "windows-x86_64";
 #[cfg(not(debug_assertions))]
-const PDF_ENGINE_RELEASE_TAG: &str = "lilt-pdf-engine-babeldoc-0.6.4-r4";
+const PDF_ENGINE_RELEASE_TAG: &str = "lilt-pdf-engine-babeldoc-0.6.4-r5";
 #[cfg(not(debug_assertions))]
 const RELEASE_REPOSITORY_OWNER: &str = "TTTTTony32";
 #[cfg(not(debug_assertions))]
@@ -1604,7 +1604,7 @@ mod tests {
 
     #[test]
     fn displays_engine_version_with_distribution_revision() {
-        assert_eq!(display_engine_version(), "babeldoc-0.6.4-r4");
+        assert_eq!(display_engine_version(), "babeldoc-0.6.4-r5");
     }
 
     #[test]
